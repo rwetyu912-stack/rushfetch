@@ -1,8 +1,9 @@
 use std::env;
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::Command;
+
+const VERSION: &str = "0.2.2";
 
 const DEFAULT_LOGO: &str = r#"         /\
         /  \
@@ -14,418 +15,83 @@ const DEFAULT_LOGO: &str = r#"         /\
   /  /        \  \
  /__/__________\__\"#;
 
-const DEFAULT_CONFIG_TEMPLATE: &str = r#"# rushfetch config (~/.config/rushfetch/config)
-# Semua baris diawali # adalah komentar.
+const HELP: &str = "\
+rushfetch - fast system info fetch tool
 
-# Path logo custom (kosong = pake logo Arch bawaan)
-# logo = ~/.config/rushfetch/logo.txt
-hide_logo = false
+USAGE:
+    rushfetch [OPTIONS]
 
-# Jarak antara logo dan teks
-separator = "  "
+OPTIONS:
+    -l, --logo <PATH>    Pakai logo ASCII dari file
+        --no-logo        Sembunyiin logo (info doang)
+    -h, --help           Tampilin bantuan
+    -v, --version        Tampilin versi
 
-# Tampilkan label (OS:, CPU:, dll)
-show_keys = true
+LOGO OTOMATIS:
+    ~/.config/rushfetch/logo.txt
+";
 
-# Lebar minimum kolom label (0 = otomatis)
-key_width = 4
-
-# Warna ANSI di label
-color = false
-
-# Urutan & modul yang ditampilkan:
-# pilihan: os, krn, wm, trm, cpu, gpu, ram, uptime, shell, pkgs, user
-modules = os, krn, wm, trm, cpu, gpu, ram
-
-# Custom module (boleh lebih dari satu baris custom = ...)
-# format: custom = "Label|Value"
-# kalau Value diawali '$', dia jalanin shell command
-# placeholder: {user} {host} {distro} {krn} {uptime} {shell}
-# contoh:
-# custom = "Arch?|BTW I use Arch"
-# custom = "Host|{user}@{host}"
-# custom = "Kernel Cmd|$uname -r"
-"#;
-
-#[derive(Clone)]
-struct Config {
-    logo_path: Option<String>,
-    hide_logo: bool,
-    separator: String,
-    show_keys: bool,
-    key_width: usize,
-    color: bool,
-    modules: Vec<String>,
-    customs: Vec<(String, String)>,
+#[derive(Clone, Copy)]
+struct Options {
+    logo_path: Option<&'static str>, // unused placeholder, real path stored as String
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            logo_path: None,
-            hide_logo: false,
-            separator: "  ".into(),
-            show_keys: true,
-            key_width: 0,
-            color: false,
-            modules: vec![
-                "os".into(),
-                "krn".into(),
-                "wm".into(),
-                "trm".into(),
-                "cpu".into(),
-                "gpu".into(),
-                "ram".into(),
-            ],
-            customs: Vec::new(),
-        }
-    }
-}
+fn parse_args() -> (Option<String>, bool, bool) {
+    // returns (logo_path, no_logo, exited)
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut logo: Option<String> = None;
+    let mut no_logo = false;
 
-fn strip_quotes(s: &str) -> String {
-    let t = s.trim();
-    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        if t.len() >= 2 {
-            return t[1..t.len() - 1].to_string();
-        }
-    }
-    t.to_string()
-}
-
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
-}
-
-fn config_path() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("rushfetch/config");
-        }
-    }
-    let mut p = PathBuf::from(env::var("HOME").unwrap_or_else(|_| ".".into()));
-    p.push(".config/rushfetch/config");
-    p
-}
-
-fn parse_config_file(path: &PathBuf, cfg: &mut Config) {
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return,
-    };
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = match line.split_once('=') {
-            Some((k, v)) => (k.trim(), strip_quotes(v)),
-            None => continue,
-        };
-
-        match k {
-            "logo" => {
-                if !v.is_empty() {
-                    cfg.logo_path = Some(v);
-                }
-            }
-            "hide_logo" => cfg.hide_logo = v.eq_ignore_ascii_case("true"),
-            "separator" => cfg.separator = v,
-            "show_keys" => cfg.show_keys = v.eq_ignore_ascii_case("true"),
-            "key_width" => {
-                if let Ok(n) = v.parse::<usize>() {
-                    cfg.key_width = n;
-                }
-            }
-            "color" => cfg.color = v.eq_ignore_ascii_case("true"),
-            "modules" => {
-                cfg.modules = v
-                    .split(',')
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-            key if key == "custom" || key.starts_with("custom_") => {
-                if let Some((label, val)) = v.split_once('|') {
-                    cfg.customs
-                        .push((label.trim().to_string(), val.trim().to_string()));
-                } else {
-                    cfg.customs.push(("Custom".into(), v));
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn generate_default_config() -> Result<PathBuf, String> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("gagal buat folder config: {}", e))?;
-    }
-    fs::write(&path, DEFAULT_CONFIG_TEMPLATE)
-        .map_err(|e| format!("gagal nulis config: {}", e))?;
-    Ok(path)
-}
-
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    let mut cfg = Config::default();
-    let mut custom_config_path: Option<PathBuf> = None;
-    let mut cli_logo: Option<String> = None;
-    let mut cli_modules: Option<Vec<String>> = None;
-    let mut cli_sep: Option<String> = None;
-    let mut cli_no_logo = false;
-    let mut cli_no_keys = false;
-    let mut cli_color: Option<bool> = None;
-    let mut do_gen_config = false;
-
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
-        let arg = &args[i];
-        match arg.as_str() {
-            "--gen-config" | "-g" => do_gen_config = true,
-            "--no-logo" => cli_no_logo = true,
-            "--no-keys" => cli_no_keys = true,
-            "--color" => cli_color = Some(true),
-            "--no-color" => cli_color = Some(false),
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                print!("{}", HELP);
+                std::process::exit(0);
+            }
+            "--version" | "-v" => {
+                println!("rushfetch {}", VERSION);
+                std::process::exit(0);
+            }
+            "--no-logo" => no_logo = true,
             "--logo" | "-l" => {
                 if let Some(p) = args.get(i + 1) {
-                    cli_logo = Some(p.clone());
+                    logo = Some(p.clone());
                     i += 1;
                 }
             }
-            "--config" | "-c" => {
-                if let Some(p) = args.get(i + 1) {
-                    custom_config_path = Some(expand_tilde(p));
-                    i += 1;
-                }
+            s if s.starts_with("--logo=") => {
+                logo = Some(s[7..].to_string());
             }
-            "--modules" | "-m" => {
-                if let Some(list) = args.get(i + 1) {
-                    cli_modules = Some(
-                        list.split(',')
-                            .map(|s| s.trim().to_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect(),
-                    );
-                    i += 1;
-                }
-            }
-            "--sep" => {
-                if let Some(s) = args.get(i + 1) {
-                    cli_sep = Some(s.clone());
-                    i += 1;
-                }
-            }
-            _ => {
-                if let Some(p) = arg.strip_prefix("--logo=") {
-                    cli_logo = Some(p.to_string());
-                } else if let Some(p) = arg.strip_prefix("--config=") {
-                    custom_config_path = Some(expand_tilde(p));
-                } else if let Some(l) = arg.strip_prefix("--modules=") {
-                    cli_modules = Some(
-                        l.split(',')
-                            .map(|s| s.trim().to_lowercase())
-                            .filter(|s| !s.is_empty())
-                            .collect(),
-                    );
-                } else if let Some(s) = arg.strip_prefix("--sep=") {
-                    cli_sep = Some(s.to_string());
-                }
-            }
+            _ => {}
         }
         i += 1;
     }
-
-    if do_gen_config {
-        match generate_default_config() {
-            Ok(p) => println!("Config dibuat di: {}", p.display()),
-            Err(e) => eprintln!("rushfetch: {}", e),
-        }
-        return;
-    }
-
-    // Load config: --config > ~/.config/rushfetch/config
-    let cfg_file = custom_config_path.unwrap_or_else(config_path);
-    parse_config_file(&cfg_file, &mut cfg);
-
-    // Apply CLI overrides
-    if let Some(l) = cli_logo {
-        cfg.logo_path = Some(l);
-    }
-    if cli_no_logo {
-        cfg.hide_logo = true;
-    }
-    if let Some(m) = cli_modules {
-        cfg.modules = m;
-    }
-    if let Some(s) = cli_sep {
-        cfg.separator = s;
-    }
-    if cli_no_keys {
-        cfg.show_keys = false;
-    }
-    if let Some(c) = cli_color {
-        cfg.color = c;
-    }
-
-    // Gather system facts
-    let distro = get_distro();
-    let kernel = get_kernel();
-    let wm = get_wm();
-    let term = get_terminal();
-    let cpu = get_cpu();
-    let gpu = get_gpu();
-    let (used_ram, total_ram, ram_pct) = get_ram();
-    let user = env::var("USER").unwrap_or_else(|_| "user".into());
-    let host = fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "host".into());
-    let uptime = get_uptime();
-    let shell = get_shell();
-    let pkgs = get_pkg_count();
-
-    let ctx = Placeholders {
-        user: &user,
-        host: &host,
-        distro: &distro,
-        krn: &kernel,
-        uptime: &uptime,
-        shell: &shell,
-    };
-
-    let mut rows: Vec<(String, String)> = Vec::new();
-    for module in &cfg.modules {
-        match module.as_str() {
-            "os" => rows.push(("OS".into(), distro.clone())),
-            "krn" => rows.push(("Krn".into(), kernel.clone())),
-            "wm" => rows.push(("WM".into(), wm.clone())),
-            "trm" => rows.push(("Trm".into(), term.clone())),
-            "cpu" => rows.push(("CPU".into(), cpu.clone())),
-            "gpu" => rows.push(("GPU".into(), gpu.clone())),
-            "ram" => rows.push((
-                "RAM".into(),
-                format!("{:.2} GiB / {:.2} GiB ({}%)", used_ram, total_ram, ram_pct),
-            )),
-            "uptime" => rows.push(("Uptime".into(), uptime.clone())),
-            "shell" => rows.push(("Shell".into(), shell.clone())),
-            "pkgs" => rows.push(("Pkgs".into(), format!("{} (pacman)", pkgs))),
-            "user" => rows.push(("User".into(), format!("{}@{}", user, host))),
-            "custom" => {
-                for (label, val) in &cfg.customs {
-                    let resolved = resolve_custom_value(val, &ctx);
-                    rows.push((label.clone(), resolved));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Load logo
-    let mut logo = if cfg.hide_logo {
-        Vec::new()
-    } else if let Some(ref p) = cfg.logo_path {
-        match fs::read_to_string(expand_tilde(p)) {
-            Ok(c) => parse_logo(&c),
-            Err(_) => parse_logo(DEFAULT_LOGO),
-        }
-    } else {
-        parse_logo(DEFAULT_LOGO)
-    };
-
-    if cfg.hide_logo {
-        logo.clear();
-    }
-
-    let auto_key_width = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
-    let kw = if cfg.key_width > 0 {
-        cfg.key_width.max(auto_key_width)
-    } else {
-        auto_key_width
-    };
-
-    let format_row = |key: &str, val: &str| -> String {
-        if !cfg.show_keys {
-            return val.to_string();
-        }
-        if cfg.color {
-            format!("\x1b[36m{:<width$}\x1b[0m: {}", key, val, width = kw)
-        } else {
-            format!("{:<width$}: {}", key, val, width = kw)
-        }
-    };
-
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-
-    if logo.is_empty() {
-        for (k, v) in &rows {
-            let _ = writeln!(out, "{}", format_row(k, v));
-        }
-    } else {
-        let logo_width = logo.iter().map(|l| l.chars().count()).max().unwrap_or(0);
-        let max_lines = logo.len().max(rows.len());
-        for idx in 0..max_lines {
-            let left = logo.get(idx).map(|s| s.as_str()).unwrap_or("");
-            let right = rows
-                .get(idx)
-                .map(|(k, v)| format_row(k, v))
-                .unwrap_or_default();
-            if right.is_empty() {
-                let _ = writeln!(out, "{}", left);
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{:<width$}{}{}",
-                    left,
-                    cfg.separator,
-                    right,
-                    width = logo_width
-                );
-            }
-        }
-    }
-    let _ = out.flush();
+    (logo, no_logo, false)
 }
 
-struct Placeholders<'a> {
-    user: &'a str,
-    host: &'a str,
-    distro: &'a str,
-    krn: &'a str,
-    uptime: &'a str,
-    shell: &'a str,
-}
-
-fn resolve_custom_value(val: &str, ctx: &Placeholders) -> String {
-    let base = if let Some(cmd) = val.strip_prefix('$') {
-        Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        val.to_string()
-    };
-
-    base.replace("{user}", ctx.user)
-        .replace("{host}", ctx.host)
-        .replace("{distro}", ctx.distro)
-        .replace("{krn}", ctx.krn)
-        .replace("{uptime}", ctx.uptime)
-        .replace("{shell}", ctx.shell)
+fn load_logo(cli: Option<String>, no_logo: bool) -> Vec<String> {
+    if no_logo {
+        return Vec::new();
+    }
+    if let Some(path) = cli {
+        if let Ok(c) = fs::read_to_string(&path) {
+            return parse_logo(&c);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let mut p = PathBuf::from(home);
+        p.push(".config/rushfetch/logo.txt");
+        if let Ok(c) = fs::read_to_string(&p) {
+            return parse_logo(&c);
+        }
+    }
+    parse_logo(DEFAULT_LOGO)
 }
 
 fn parse_logo(content: &str) -> Vec<String> {
-    let mut lines: Vec<String> = content
-        .replace("\r\n", "\n")
+    let normalized = content.replace("\r\n", "\n");
+    let mut lines: Vec<String> = normalized
         .lines()
         .map(|l| l.trim_end().to_string())
         .collect();
@@ -444,13 +110,22 @@ fn parse_logo(content: &str) -> Vec<String> {
 
 fn get_distro() -> String {
     if let Ok(content) = fs::read_to_string("/etc/os-release") {
+        let mut name: Option<String> = None;
         for line in content.lines() {
             if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
                 return v.trim_matches('"').to_string();
             }
+            if name.is_none() {
+                if let Some(v) = line.strip_prefix("NAME=") {
+                    name = Some(v.trim_matches('"').to_string());
+                }
+            }
+        }
+        if let Some(n) = name {
+            return n;
         }
     }
-    "Arch Linux".to_string()
+    "Linux".to_string()
 }
 
 fn get_kernel() -> String {
@@ -468,44 +143,67 @@ fn is_wm_name(name: &str) -> bool {
     )
 }
 
+fn read_ppid(pid: u32) -> Option<(u32, String)> {
+    let s = fs::read_to_string(format!("/proc/{}/stat", pid)).ok()?;
+    let open = s.find('(')?;
+    let close = s.rfind(')')?;
+    let comm = s.get(open + 1..close)?.to_string();
+    let rest = s.get(close + 2..)?;
+    let mut it = rest.split_whitespace();
+    let _state = it.next()?;
+    let ppid: u32 = it.next()?.parse().ok()?;
+    Some((ppid, comm))
+}
+
+fn fmt_wm(name: &str, wayland: bool) -> String {
+    let n = name.split(':').next().unwrap_or(name).trim();
+    if wayland {
+        format!("{} (Wayland)", n)
+    } else {
+        n.to_string()
+    }
+}
+
 fn get_wm() -> String {
-    let is_wayland = env::var("WAYLAND_DISPLAY").is_ok();
-    if let Ok(wm) = env::var("XDG_CURRENT_DESKTOP") {
-        if !wm.is_empty() {
-            return if is_wayland {
-                format!("{} (Wayland)", wm)
-            } else {
-                wm
-            };
+    let is_wayland = env::var_os("WAYLAND_DISPLAY").is_some();
+
+    // Fast path: env vars
+    for key in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"] {
+        if let Ok(v) = env::var(key) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return fmt_wm(v, is_wayland);
+            }
         }
     }
+    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        return fmt_wm("hyprland", is_wayland);
+    }
+    if env::var_os("SWAYSOCK").is_some() {
+        return fmt_wm("sway", is_wayland);
+    }
+    if env::var_os("I3SOCK").is_some() {
+        return fmt_wm("i3", is_wayland);
+    }
 
+    // Fallback: walk PPID
     let mut pid = std::process::id();
-    for _ in 0..10 {
-        let status = match fs::read_to_string(format!("/proc/{}/status", pid)) {
-            Ok(s) => s,
-            Err(_) => break,
+    for _ in 0..12 {
+        let (ppid, _) = match read_ppid(pid) {
+            Some(x) => x,
+            None => break,
         };
-        let ppid: u32 = status
-            .lines()
-            .find_map(|l| l.strip_prefix("PPid:\t"))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
         if ppid <= 1 {
             break;
         }
-        if let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", ppid)) {
-            let name = comm.trim();
-            if is_wm_name(name) {
-                return if is_wayland {
-                    format!("{} (Wayland)", name)
-                } else {
-                    name.to_string()
-                };
+        if let Some((_, comm)) = read_ppid(ppid) {
+            if is_wm_name(&comm) {
+                return fmt_wm(&comm, is_wayland);
             }
         }
         pid = ppid;
     }
+
     if is_wayland {
         "Unknown (Wayland)".into()
     } else {
@@ -514,47 +212,11 @@ fn get_wm() -> String {
 }
 
 fn get_terminal() -> String {
-    env::var("TERM").unwrap_or_else(|_| "foot".into())
-}
-
-fn get_shell() -> String {
-    env::var("SHELL")
+    env::var("TERM_PROGRAM")
         .ok()
-        .and_then(|s| PathBuf::from(s).file_name().map(|f| f.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "unknown".into())
-}
-
-fn get_uptime() -> String {
-    let secs = fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-        .unwrap_or(0.0) as u64;
-
-    let d = secs / 86400;
-    let h = (secs % 86400) / 3600;
-    let m = (secs % 3600) / 60;
-
-    if d > 0 {
-        format!("{}d {}h {}m", d, h, m)
-    } else if h > 0 {
-        format!("{}h {}m", h, m)
-    } else {
-        format!("{}m", m)
-    }
-}
-
-fn get_pkg_count() -> usize {
-    fs::read_dir("/var/lib/pacman/local")
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.path().is_dir())
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    !n.starts_with('.') && n.contains('-')
-                })
-                .count()
-        })
-        .unwrap_or(0)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("TERM").ok())
+        .unwrap_or_else(|| "foot".into())
 }
 
 fn get_cpu() -> String {
@@ -562,37 +224,73 @@ fn get_cpu() -> String {
         Ok(c) => c,
         Err(_) => return "Unknown CPU".into(),
     };
+
     let raw = match content.lines().find(|l| l.starts_with("model name")) {
         Some(l) => l.split(':').nth(1).unwrap_or("").trim(),
         None => return "Unknown CPU".into(),
     };
-    let model = raw
+
+    // Pisahin model vs freq bawaan di nama
+    let (model_raw, model_freq) = match raw.split_once('@') {
+        Some((m, f)) => {
+            let fl = f.trim().to_lowercase();
+            let ghz = if let Some(x) = fl.strip_suffix("ghz") {
+                x.trim().parse::<f64>().ok()
+            } else if let Some(x) = fl.strip_suffix("mhz") {
+                x.trim().parse::<f64>().ok().map(|v| v / 1000.0)
+            } else {
+                None
+            };
+            (m.trim(), ghz)
+        }
+        None => (raw.trim(), None),
+    };
+
+    let model = model_raw
         .replace(" CPU ", " ")
-        .split('@')
-        .next()
-        .unwrap_or(raw)
+        .replace("  ", " ")
         .trim()
         .to_string();
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+    // Jumlah thread dari cpuinfo (hemat syscall)
+    let threads = content
+        .lines()
+        .filter(|l| l.starts_with("processor"))
+        .count();
 
-    let freq = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    // Freq prioritas: cpuinfo_max_freq > model_freq > rata-rata cpu MHz
+    let max_freq_ghz = fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
         .ok()
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .map(|khz| format!("{:.2} GHz", khz / 1_000_000.0))
-        .or_else(|| {
-            content
-                .lines()
-                .find(|l| l.starts_with("cpu MHz"))
-                .and_then(|l| l.split(':').nth(1))
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .map(|mhz| format!("{:.2} GHz", mhz / 1000.0))
-        })
-        .unwrap_or_else(|| "Unknown GHz".into());
+        .map(|khz| khz / 1_000_000.0);
 
-    format!("{} ({}) @ {}", model, threads, freq)
+    let freq = if let Some(g) = max_freq_ghz {
+        g
+    } else if let Some(g) = model_freq {
+        g
+    } else {
+        let mut sum = 0.0;
+        let mut cnt = 0u32;
+        for l in content.lines() {
+            if l.starts_with("cpu MHz") {
+                if let Some(v) = l.split(':').nth(1).and_then(|v| v.trim().parse::<f64>().ok()) {
+                    sum += v;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt > 0 {
+            (sum / cnt as f64) / 1000.0
+        } else {
+            0.0
+        }
+    };
+
+    if freq > 0.0 {
+        format!("{} ({}) @ {:.2} GHz", model, threads, freq)
+    } else {
+        format!("{} ({})", model, threads)
+    }
 }
 
 fn lookup_pci_name(vendor: &str, device: &str) -> Option<String> {
@@ -601,28 +299,23 @@ fn lookup_pci_name(vendor: &str, device: &str) -> Option<String> {
     } else {
         "/usr/share/misc/pci.ids"
     };
-    let content = fs::read_to_string(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
     let vendor_prefix = format!("{}  ", vendor);
     let device_prefix = format!("\t{}  ", device);
 
     let mut in_vendor = false;
-    for line in content.lines() {
+    for line in reader.lines().flatten() {
         if !in_vendor {
             if line.starts_with(&vendor_prefix) {
                 in_vendor = true;
             }
-        } else {
-            if line.starts_with(&device_prefix) {
-                let after = line
-                    .trim_start_matches('\t')
-                    .get(4..)
-                    .unwrap_or("")
-                    .trim();
-                return Some(after.to_string());
-            }
-            if !line.starts_with('\t') && !line.starts_with('#') && !line.is_empty() {
-                break;
-            }
+        } else if line.starts_with(&device_prefix) {
+            let after = line.trim_start_matches('\t').get(4..).unwrap_or("").trim();
+            return Some(after.to_string());
+        } else if !line.starts_with('\t') && !line.starts_with('#') && !line.is_empty() {
+            break;
         }
     }
     None
@@ -674,16 +367,32 @@ fn clean_gpu_name(mut s: String) -> String {
 }
 
 fn get_gpu() -> String {
+    let mut devices: Vec<(u8, String)> = Vec::new();
+
     if let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") {
         for entry in entries.flatten() {
             let path = entry.path();
-            let class = match fs::read_to_string(path.join("class")) {
+            let class_raw = match fs::read_to_string(path.join("class")) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            if !class.trim().starts_with("0x03") {
+            let class_str = class_raw.trim().trim_start_matches("0x");
+            let class = match u32::from_str_radix(class_str, 16) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            // Class 0x03 = display controller
+            if (class >> 16) != 0x03 {
                 continue;
             }
+            let subclass = (class >> 8) & 0xFF;
+            let priority = match subclass {
+                0x00 => 0u8, // VGA
+                0x02 => 1u8, // 3D
+                0x80 => 2u8, // Display
+                _ => 3u8,
+            };
+
             let vendor = fs::read_to_string(path.join("vendor"))
                 .map(|s| s.trim().trim_start_matches("0x").to_lowercase())
                 .unwrap_or_default();
@@ -691,13 +400,24 @@ fn get_gpu() -> String {
                 .map(|s| s.trim().trim_start_matches("0x").to_lowercase())
                 .unwrap_or_default();
 
-            if let Some(raw_name) = lookup_pci_name(&vendor, &device) {
-                return clean_gpu_name(raw_name);
+            if vendor.is_empty() || device.is_empty() {
+                continue;
             }
-            return format!("GPU {}:{}", vendor, device);
+
+            let name = lookup_pci_name(&vendor, &device)
+                .map(clean_gpu_name)
+                .unwrap_or_else(|| format!("GPU {}:{}", vendor, device));
+
+            devices.push((priority, name));
         }
     }
-    "Unknown GPU".into()
+
+    devices.sort_by_key(|(p, _)| *p);
+    devices
+        .into_iter()
+        .next()
+        .map(|(_, n)| n)
+        .unwrap_or_else(|| "Unknown GPU".into())
 }
 
 fn get_ram() -> (f64, f64, u8) {
@@ -705,6 +425,7 @@ fn get_ram() -> (f64, f64, u8) {
         Ok(c) => c,
         Err(_) => return (0.0, 0.0, 0),
     };
+
     let mut total_kb = 0u64;
     let mut avail_kb = 0u64;
     let mut free_kb = 0u64;
@@ -724,9 +445,11 @@ fn get_ram() -> (f64, f64, u8) {
             _ => {}
         }
     }
+
     if avail_kb == 0 {
         avail_kb = free_kb + buffers_kb + cached_kb;
     }
+
     let used_kb = total_kb.saturating_sub(avail_kb);
     let total_gib = total_kb as f64 / (1024.0 * 1024.0);
     let used_gib = used_kb as f64 / (1024.0 * 1024.0);
@@ -736,4 +459,62 @@ fn get_ram() -> (f64, f64, u8) {
         0
     };
     (used_gib, total_gib, pct)
+}
+
+fn main() {
+    let (cli_logo, no_logo, _) = parse_args();
+
+    let distro = get_distro();
+    let kernel = get_kernel();
+    let wm = get_wm();
+    let term = get_terminal();
+    let cpu = get_cpu();
+    let gpu = get_gpu();
+    let (used_ram, total_ram, ram_pct) = get_ram();
+
+    let info = [
+        format!("OS:  {}", distro),
+        format!("Krn: {}", kernel),
+        format!("WM:  {}", wm),
+        format!("Trm: {}", term),
+        format!("CPU: {}", cpu),
+        format!("GPU: {}", gpu),
+        format!(
+            "RAM: {:.2} GiB / {:.2} GiB ({}%)",
+            used_ram, total_ram, ram_pct
+        ),
+    ];
+
+    let logo = load_logo(cli_logo, no_logo);
+
+    let mut out = String::with_capacity(1024);
+
+    if logo.is_empty() {
+        for line in &info {
+            out.push_str(line);
+            out.push('\n');
+        }
+    } else {
+        let logo_width = logo.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let max_lines = logo.len().max(info.len());
+        for i in 0..max_lines {
+            let left = logo.get(i).map(|s| s.as_str()).unwrap_or("");
+            let right = info.get(i).map(|s| s.as_str()).unwrap_or("");
+            if right.is_empty() {
+                out.push_str(left);
+                out.push('\n');
+            } else {
+                out.push_str(left);
+                let pad = logo_width.saturating_sub(left.chars().count());
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out.push_str("  ");
+                out.push_str(right);
+                out.push('\n');
+            }
+        }
+    }
+
+    let _ = io::stdout().lock().write_all(out.as_bytes());
 }
