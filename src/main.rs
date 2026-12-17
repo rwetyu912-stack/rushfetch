@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 
-const VERSION: &str = "3.1.0";
+const VERSION: &str = "3.1.1";
 
 const DEFAULT_LOGO: &str = r#"         /\
         /  \
