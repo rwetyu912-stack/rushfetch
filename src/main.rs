@@ -5,15 +5,13 @@ use std::path::PathBuf;
 
 const VERSION: &str = "3.1.1";
 
-const DEFAULT_LOGO: &str = r#"         /\
-        /  \
-       /    \
-      /  /\  \
-     /  /  \  \
-    /  /    \  \
-   /  /      \  \
-  /  /        \  \
- /__/__________\__\"#;
+const DEFAULT_LOGO: &str = r#"      /\
+     /  \
+    /    \
+   /      \
+  /   ,,   \
+ /   |  |   \
+/_-''    ''-_\"#;
 
 const HELP: &str = "\
 rushfetch - fast system info fetch tool
