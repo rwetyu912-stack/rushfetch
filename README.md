@@ -1,5 +1,7 @@
 # rushfetch
 
+> **Status: Advanced development** — tahap pengembangan lanjut, fitur inti sudah jalan dan terus disempurnakan.
+
 System info fetch tool cepat untuk Linux, ditulis pakai **Rust** tanpa dependency eksternal. Menampilkan OS, kernel, WM, terminal, CPU, GPU, dan RAM dengan logo ASCII di sebelahnya.
 
 ## Fitur
